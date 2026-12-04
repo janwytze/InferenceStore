@@ -1,68 +1,76 @@
 # InferenceStore
 
-[![deploy status](https://github.com/janwytze/inferencestore/workflows/test%20suite/badge.svg)](https://github.com/janwytze/inferencestore/actions)
+InferenceStore records model responses for integration tests. Run it in `collect` mode with a gRPC or HTTP inference server, then run it in `serve` mode with the recording directory mounted. The same unary recording can answer a gRPC request, a JSON HTTP request, or a Triton binary HTTP request.
 
-A lightweight Inference Protocol GRPC service that caches inference requests.
+## Record and replay the example model
 
-InferenceStore can be used as a CI/CD and local development tool, so for example not a full
-[NVIDIA Triton](https://developer.nvidia.com/triton-inference-server) instance needs to be started to do inference.
-The service acts like an Inference Protocol service, but internally proxies the requests to an actual Inference Protocol
-service. Once a request has completed, the inputs and outputs are cached. When a request with the same input occurs
-again, the corresponding outputs are returned, without actually using the model.
+Install Docker Compose and Git LFS. From a checkout of this repository, initialize the pinned protobuf submodule and fetch the example ONNX model.
 
-This tool is still under active development, which means that breaking changes can occur.
-The tool is currently in an early stage, so not all features are available yet.
+```sh
+git submodule update --init
+git lfs pull
+docker compose --profile collect up --build -d
+until curl -fsS http://localhost:8000/v2/models/simple/ready >/dev/null; do sleep 1; done
 
-## Why InferenceStore?
-
-InferenceStore has been developed to make testing of applications that use Triton models more efficient.
-If you run integrations tests for every commit for an application that depends on Triton, the tests can take up a lot of
-resources and cost a lot of time. The Triton Docker image is several GBs, and a decent model also adds a few more GBs.
-
-This tool works in the magnitude of MBs instead of GBs. This reduces time and resources. It is not needed to run a full
-Triton Docker image to test your application end-to-end, but just a small InferenceStore Docker image. The full ONNX
-model is also not needed, since the model outputs are cached.
-
-This tool is fully compatible with the Open Inference Protocol (V2 Inference Protocol), like Triton, Seldon, OpenVINO
-and TorchServe.
-
-## Getting started
-
-Currently, this service only has a Docker image available.
-Using it in your project can be done using the following `docker-compose.yml` file:
-
-```yaml
-version: '3.8'
-services:
-  inference_store:
-    image: ghcr.io/janwytze/inferencestore:0.0.0
-    ports:
-      - "50051:50051"
-    environment:
-      - APP__MODE=collect # Change to "serve" to use the cache.
-      - APP__TARGET_SERVER__HOST=http://triton:8001
-    volumes:
-      - "./inferencestore:/app/inferencestore" # Directory to store the cache.
-
-  triton:
-    image: nvcr.io/nvidia/tritonserver:23.02-py3
-    ports:
-      - "8001:8001"
-    volumes:
-      - "./models:/models"
-    command: [ "tritonserver", "--model-repository=/models" ]
+infer() {
+  curl --fail-with-body -sS http://localhost:8000/v2/models/simple/infer \
+    -H 'Content-Type: application/json' \
+    -d '{"inputs":[{"name":"input","datatype":"FP32","shape":[1,2],"data":[1,-1]}]}'
+}
+infer
+docker compose --profile collect down
+APP__MODE=serve docker compose up -d inference_store
+until curl -fsS http://localhost:8000/v2/health/ready >/dev/null; do sleep 1; done
+infer
+docker compose down
 ```
 
-This `docker-compose.yml` file starts an InferenceStore service and a Triton service.
-Doing inference requests to `inference_store` service will cache the outputs in the `./inferencestore` directory.
-When the Triton service is down, the InferenceStore service will return the cached outputs.
+The second call reads from `./inferencestore/v2/`. For gRPC clients, use `localhost:50051`. The first run downloads Triton. Subsequent offline runs require only the recorder image and the recordings.
 
-## How it works
+## Protocol coverage
 
-InferenceStore out-of-the-box Docker image that can be used to run the tool locally, or in CI/CD.
-In a later development stadium executables will also be available.
-The tool uses [tonic](https://github.com/hyperium/tonic) for the GRPC service.
-The [Triton](https://github.com/triton-inference-server/common/tree/00b3a71519e32e3bc954e9f0d067e155ef8f1a6c/protobuf) protobuf definitions are used.
+| Client operation | Collect | Serve |
+| --- | --- | --- |
+| Server health and metadata | Local identity, recorder readiness, available extensions | Local identity, initialized store, available extensions |
+| Model readiness and metadata | Check recordings or upstream, capture metadata during inference | Recorded model availability and metadata |
+| Unary inference, optional model version | Match or record from either upstream | Replay through either client transport |
+| HTTP JSON and Triton binary tensors | JSON, binary, mixed per-output encodings | Same encoding choices |
+| Bidirectional gRPC inference | Replay or record a gRPC upstream stream | Replay recorded exchanges and final markers |
+| Model configuration, statistics, repository index | Record reads | Replay snapshots |
+| Trace and log settings | Record reads and forward writes | Replay recorded reads, reject writes |
+| Repository load/unload, system/CUDA shared-memory operations | Forward to a capable upstream | Unsupported |
+| Sequence and shared-memory inference | Forward live | Unsupported |
 
-When an inference request comes in, it will check if a request with the same inputs has already been cached.
-If not, the call is redirected to a target server (e.g. a Triton server), the response will be cached in the directory supplied in the settings (`./inferencestore` by default).
+Shared-memory forwarding requires the client and upstream to share the IPC resources used by Triton. Stream recordings preserve the request/response order observed on a connection. The first request selects the recorded exchange. Replay sends each response once its preceding requests have arrived. Use separate recording directories for conversations that start identically and then branch. An HTTP upstream supports unary inference.
+
+The standard gRPC probe `grpc.health.v1.Health/Check` reports the same readiness as `ServerReady`.
+
+The service implements the six core Open Inference Protocol operations and the Triton extensions above. [KServe protocol](https://github.com/kserve/open-inference-protocol) · [Triton extension specifications](https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/protocol/README.html)
+
+## Configuration and matching
+
+Settings come from built-in defaults, `inferencestore.yaml` in the working directory, then `APP__...` environment overrides. Use `APP__TARGET_SERVER__TRANSPORT=http` and `APP__TARGET_SERVER__HOST=http://triton:8000` for an HTTP upstream. The default upstream is gRPC at `http://localhost:8001`. Set `APP__SERVER__PORT` or `APP__SERVER__HTTP_PORT` to change the listeners.
+
+Inputs match on model, version, tensor names, shapes, datatypes and value bytes. Request IDs are ignored by default and the response echoes the caller's ID. Request, input, and requested-output parameters each support `disable`, `match_keys`, and `ignore_keys`. Configure matching for any application parameters that change the result. Enable `match_pruned_output` to answer a requested subset from a recording with more outputs.
+
+For environment overrides, use JSON for lists and maps. For example, `APP__REQUEST_MATCHING__PARAMETER_KEYS='["backend"]'` selects the request keys in `match_keys` mode, and `APP__REQUEST_MATCHING__INPUT_PARAMETER_KEYS='{"IMAGE":["scale"]}'` supplies case-sensitive tensor names and parameter keys. YAML accepts native lists and maps.
+
+Use a separate recording directory for each upstream, model revision, and matching configuration. The first matching result is retained. The recorder loads an index at startup and verifies payloads on read. Re-collect legacy `.inferstore` files into the new format.
+
+## Build and test
+
+Install the pinned Rust toolchain and `protoc`, then initialize the protobuf submodule as above.
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked
+python -m pip install 'tritonclient[http,grpc]==2.75.0' 'grpcio-health-checking==1.75.1'
+python tests/interop.py
+python tests/config_and_errors.py
+docker build -t inferencestore:test .
+python tests/triton.py inferencestore:test
+```
+
+The fixture suite uses local ports and temporary recording directories. The real-model suite runs the built recorder image against a dedicated Triton container. It compares results with direct inference on `simple`, removes Triton and the collectors, then starts fresh recorder containers and checks offline replay from the saved volumes with both official clients. The Docker CI job runs this suite on pull requests.

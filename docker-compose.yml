@@ -1,13 +1,15 @@
-version: "3.8"
 services:
   inference_store:
     build: .
-    ports:
-      - "50051:50051"
-  triton:
-    image: nvcr.io/nvidia/tritonserver:23.02-py3
-    ports:
-      - "8001:8001"
+    ports: ["50051:50051", "8000:8000"]
+    environment:
+      APP__MODE: ${APP__MODE:-collect}
+      APP__TARGET_SERVER__HOST: http://triton:8001
     volumes:
-      - "./models:/models"
-    command: [ "tritonserver", "--model-repository=/models" ]
+      - ./inferencestore:/app/inferencestore
+  triton:
+    profiles: [collect]
+    image: nvcr.io/nvidia/tritonserver:25.11-py3
+    volumes:
+      - ./models:/models:ro
+    command: ["tritonserver", "--model-repository=/models", "--model-control-mode=explicit", "--load-model=simple"]

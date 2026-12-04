@@ -1,117 +1,76 @@
-mod caching;
-mod parsing;
+mod extension;
+mod http;
 mod service;
 mod settings;
-mod utils;
-
-use crate::caching::cachestore::CacheStore;
-use crate::service::inference_protocol::grpc_inference_service_client::GrpcInferenceServiceClient;
-use crate::service::inference_protocol::grpc_inference_service_server::GrpcInferenceServiceServer;
-use crate::settings::ServerMode;
-use log::{error, info, LevelFilter};
-use settings::Settings;
-use std::io::ErrorKind::NotFound;
-use std::path::PathBuf;
-use std::{fs, io};
-use tonic::transport::Server;
-
+mod store;
+mod stream;
+mod tensor;
+mod wire;
+pub mod proto {
+    tonic::include_proto!("inference");
+}
+pub mod health {
+    tonic::include_proto!("grpc.health.v1");
+}
+use anyhow::Context;
+use proto::grpc_inference_service_server::GrpcInferenceServiceServer;
+use std::path::Path;
+const LIMIT: usize = 128 * 1024 * 1024;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    env_logger::init();
-
-    let settings = match Settings::new() {
-        Ok(settings) => settings,
-        Err(err) => {
-            error!("Could not load config: {}", err.to_string());
-            std::process::exit(1)
-        }
-    };
-
-    log::set_max_level(if settings.debug {
-        LevelFilter::Debug
-    } else {
-        LevelFilter::Info
-    });
-
-    let addr = format!("{}:{}", settings.server.host, settings.server.port).parse()?;
-
-    let inference_client = match settings.mode {
-        ServerMode::Collect => {
-            match GrpcInferenceServiceClient::connect(settings.target_server.host.clone()).await {
-                Ok(client) => {
-                    info!(
-                        "Connected to target grpc inference service {}",
-                        settings.target_server.host.clone()
-                    );
-                    Some(client)
-                }
-                Err(err) => {
-                    error!(
-                        "Could not connect to grpc inference service {}: {}",
-                        settings.target_server.host.clone(),
-                        err.to_string()
-                    );
-                    std::process::exit(1)
-                }
-            }
-        }
-        ServerMode::Serve => {
-            info!("Started in serving mode, not connecting");
-            None
-        }
-    };
-
-    let inference_store_path = PathBuf::from(&settings.request_collection.path);
-    let inference_store = CacheStore::new(inference_store_path.clone());
-    let config_store = CacheStore::new(inference_store_path.clone());
-
-    match inference_store.load().await {
-        Err(err)
-            if err
-                .downcast_ref::<io::Error>()
-                .map_or(false, |e| e.kind() == NotFound) =>
-        {
-            fs::create_dir_all(&inference_store_path)?;
-            info!(
-                "Created path {} to store inference files",
-                inference_store_path.display()
-            );
-        }
-        Err(err) => return Err(err.into()),
-        _ => {}
-    }
-
-    match config_store.load().await {
-        Err(err)
-            if err
-                .downcast_ref::<io::Error>()
-                .map_or(false, |e| e.kind() == NotFound) =>
-        {
-            fs::create_dir_all(&inference_store_path)?;
-            info!(
-                "Created path {} to store inference files",
-                inference_store_path.display()
-            );
-        }
-        Err(err) => return Err(err.into()),
-        _ => {}
-    }
-
-    let service = service::InferenceStoreGrpcInferenceService::new(
-        settings,
-        inference_store,
-        config_store,
-        inference_client,
+    let settings = settings::Settings::new().context("Could not load InferenceStore settings from inferencestore.yaml or APP__ environment variables")?;
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or(if settings.debug { "debug" } else { "info" }),
+    )
+    .init();
+    let grpc = tokio::net::TcpListener::bind((settings.server.host.as_str(), settings.server.port))
+        .await
+        .with_context(|| {
+            format!(
+                "Could not bind the gRPC listener on {}:{}",
+                settings.server.host, settings.server.port
+            )
+        })?;
+    let http =
+        tokio::net::TcpListener::bind((settings.server.host.as_str(), settings.server.http_port))
+            .await
+            .with_context(|| {
+                format!(
+                    "Could not bind the HTTP listener on {}:{}",
+                    settings.server.host, settings.server.http_port
+                )
+            })?;
+    let store =
+        store::Store::open(Path::new(&settings.request_collection.path)).with_context(|| {
+            format!(
+                "Could not open recording directory {}",
+                settings.request_collection.path
+            )
+        })?;
+    let service = service::Service::new(settings, store)?;
+    log::info!(
+        "gRPC on {}, HTTP on {}",
+        grpc.local_addr()?,
+        http.local_addr()?
     );
-    let service_server =
-        GrpcInferenceServiceServer::new(service).max_decoding_message_size(1024 * 1024 * 128);
-
-    info!("Starting GRPC server on {}", addr);
-
-    Server::builder()
-        .add_service(service_server)
-        .serve(addr)
-        .await?;
-
+    let router = http::router(service.clone());
+    let health_service = health::health_server::HealthServer::new(service.clone());
+    let grpc_service = GrpcInferenceServiceServer::new(service)
+        .max_decoding_message_size(LIMIT)
+        .max_encoding_message_size(LIMIT);
+    tokio::try_join!(
+        async { axum::serve(http, router).await.map_err(anyhow::Error::from) },
+        async {
+            tonic::transport::Server::builder()
+                .add_service(health_service)
+                .add_service(grpc_service)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(grpc))
+                .await
+                .map_err(anyhow::Error::from)
+        }
+    )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,10 +1,8 @@
-use crate::parsing::input::MatchConfig;
 use config::{Config, Environment, File};
 use serde::Deserialize;
 use std::collections::HashMap;
 
 #[derive(Deserialize, PartialEq, Clone)]
-#[allow(unused)]
 pub enum ServerMode {
     // Collect responses to later be used.
     #[serde(alias = "collect")]
@@ -16,21 +14,20 @@ pub enum ServerMode {
 }
 
 #[derive(Deserialize, Clone)]
-#[allow(unused)]
 pub struct TargetServer {
+    pub transport: Transport,
     pub host: String,
 }
 
 #[derive(Deserialize, Clone)]
-#[allow(unused)]
 pub struct Server {
     pub host: String,
 
     pub port: u16,
+    pub http_port: u16,
 }
 
 #[derive(Deserialize, PartialEq, Clone)]
-#[allow(unused)]
 pub enum ParameterMatching {
     // Do not match any parameters.
     #[serde(alias = "disable")]
@@ -46,7 +43,6 @@ pub enum ParameterMatching {
 }
 
 #[derive(Deserialize, Clone)]
-#[allow(unused)]
 pub struct RequestMatching {
     // When true, the requests id of an incoming request needs to be equal to the request id of a cached request to be considered a match.
     pub match_id: bool,
@@ -74,13 +70,11 @@ pub struct RequestMatching {
 }
 
 #[derive(Deserialize, Clone)]
-#[allow(unused)]
 pub struct RequestCollection {
     pub path: String,
 }
 
 #[derive(Deserialize, Clone)]
-#[allow(unused)]
 pub struct Settings {
     pub debug: bool,
     pub mode: ServerMode,
@@ -96,6 +90,8 @@ impl Settings {
             .set_default("debug", false)?
             .set_default("mode", "collect")?
             .set_default("server.host", "0.0.0.0")?
+            .set_default("target_server.transport", "grpc")?
+            .set_default("server.http_port", 8000u16)?
             .set_default("server.port", 50051u16)?
             .set_default("target_server.host", "http://localhost:8001")?
             .set_default("request_matching.match_id", false)?
@@ -112,8 +108,7 @@ impl Settings {
                 HashMap::<String, Vec<String>>::new(),
             )?
             .set_default("request_matching.match_pruned_output", false)?
-            .set_default("request_collection.path", "inferencestore")
-            .unwrap()
+            .set_default("request_collection.path", "inferencestore")?
             .add_source(File::with_name("inferencestore").required(false))
             .add_source(Environment::with_prefix("APP").separator("__"))
             .build()?;
@@ -122,38 +117,11 @@ impl Settings {
 
         Ok(c)
     }
+}
 
-    pub fn get_match_config(&self) -> MatchConfig {
-        return MatchConfig {
-            match_id: self.request_matching.match_id,
-            parameter_keys: if self.request_matching.parameter_matching
-                == ParameterMatching::Disable
-            {
-                vec![]
-            } else {
-                self.request_matching.parameter_keys.clone()
-            },
-            exclude_parameters: self.request_matching.parameter_matching
-                != ParameterMatching::MatchKeys,
-            input_parameter_keys: if self.request_matching.input_parameter_matching
-                == ParameterMatching::Disable
-            {
-                HashMap::new()
-            } else {
-                self.request_matching.input_parameter_keys.clone()
-            },
-            exclude_input_parameters: self.request_matching.input_parameter_matching
-                != ParameterMatching::MatchKeys,
-            output_parameter_keys: if self.request_matching.output_parameter_matching
-                == ParameterMatching::Disable
-            {
-                HashMap::new()
-            } else {
-                self.request_matching.output_parameter_keys.clone()
-            },
-            exclude_output_parameters: self.request_matching.output_parameter_matching
-                != ParameterMatching::MatchKeys,
-            match_pruned_output: self.request_matching.match_pruned_output,
-        };
-    }
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    Grpc,
+    Http,
 }

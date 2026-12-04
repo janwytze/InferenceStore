@@ -137,7 +137,7 @@ async fn run(
             }
             continue;
         }
-        let Upstream::Grpc(mut client) = s.upstream.clone() else {
+        let Upstream::Grpc(mut client, target) = s.upstream.clone() else {
             if key.is_none() {
                 return Err(Status::unimplemented(
                     "stateful inference requires live upstream",
@@ -202,7 +202,12 @@ async fn run(
                     }
                 }
             }
-            Err(status) => Some(status),
+            Err(status) => {
+                if std::error::Error::source(&status).is_some() {
+                    return Err(crate::service::grpc_error(status, &target));
+                }
+                Some(status)
+            }
         };
         if let (Some(k), Some(mut file)) = (key, events) {
             if let Some(status) = &terminal {

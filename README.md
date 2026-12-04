@@ -43,6 +43,8 @@ The second call reads from `./inferencestore/v2/`. For gRPC clients, use `localh
 
 Shared-memory forwarding requires the client and upstream to share the IPC resources used by Triton. Stream recordings preserve the request/response order observed on a connection. The first request selects the recorded exchange. Replay sends each response once its preceding requests have arrived. Use separate recording directories for conversations that start identically and then branch. An HTTP upstream supports unary inference.
 
+The standard gRPC probe `grpc.health.v1.Health/Check` reports the same readiness as `ServerReady`.
+
 The service implements the six core Open Inference Protocol operations and the Triton extensions above. [KServe protocol](https://github.com/kserve/open-inference-protocol) · [Triton extension specifications](https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/protocol/README.html)
 
 ## Configuration and matching
@@ -50,6 +52,8 @@ The service implements the six core Open Inference Protocol operations and the T
 Settings come from built-in defaults, `inferencestore.yaml` in the working directory, then `APP__...` environment overrides. Use `APP__TARGET_SERVER__TRANSPORT=http` and `APP__TARGET_SERVER__HOST=http://triton:8000` for an HTTP upstream. The default upstream is gRPC at `http://localhost:8001`. Set `APP__SERVER__PORT` or `APP__SERVER__HTTP_PORT` to change the listeners.
 
 Inputs match on model, version, tensor names, shapes, datatypes and value bytes. Request IDs are ignored by default and the response echoes the caller's ID. Request, input, and requested-output parameters each support `disable`, `match_keys`, and `ignore_keys`. Configure matching for any application parameters that change the result. Enable `match_pruned_output` to answer a requested subset from a recording with more outputs.
+
+For environment overrides, use JSON for lists and maps. For example, `APP__REQUEST_MATCHING__PARAMETER_KEYS='["backend"]'` selects the request keys in `match_keys` mode, and `APP__REQUEST_MATCHING__INPUT_PARAMETER_KEYS='{"IMAGE":["scale"]}'` supplies case-sensitive tensor names and parameter keys. YAML accepts native lists and maps.
 
 Use a separate recording directory for each upstream, model revision, and matching configuration. The first matching result is retained. The recorder loads an index at startup and verifies payloads on read. Re-collect legacy `.inferstore` files into the new format.
 
@@ -62,8 +66,9 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked
-python -m pip install 'tritonclient[http,grpc]==2.75.0'
+python -m pip install 'tritonclient[http,grpc]==2.75.0' 'grpcio-health-checking==1.75.1'
 python tests/interop.py
+python tests/config_and_errors.py
 docker build -t inferencestore:test .
 python tests/triton.py inferencestore:test
 ```

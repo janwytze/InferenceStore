@@ -5,24 +5,39 @@ use crate::{
     store::{Key, Record, Store},
     stream,
 };
+use anyhow::Context;
 use grpc_inference_service_client::GrpcInferenceServiceClient as Client;
 use grpc_inference_service_server::GrpcInferenceService;
 use prost::Message;
+use std::error::Error;
 use std::sync::Arc;
 use tonic::{
     Request, Response, Status,
     transport::{Channel, Endpoint},
 };
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub type Rpc<T> = Result<T, Status>;
 pub fn internal(e: impl std::fmt::Display) -> Status {
-    Status::internal(e.to_string())
+    Status::internal(format!("{e:#}"))
 }
 pub fn invalid(e: impl std::fmt::Display) -> Status {
     Status::invalid_argument(e.to_string())
 }
+pub fn connection_error(transport: &str, target: &str) -> Status {
+    Status::unavailable(format!(
+        "Could not reach the {transport} upstream at {target}. Check target_server.host and that the inference server is listening."
+    ))
+}
+pub fn grpc_error(status: Status, target: &str) -> Status {
+    if status.code() == tonic::Code::Unavailable && status.source().is_some() {
+        connection_error("gRPC", target)
+    } else {
+        status
+    }
+}
 #[derive(Clone)]
 pub enum Upstream {
-    Grpc(Client<Channel>),
+    Grpc(Client<Channel>, String),
     Http(http::Client),
     Offline,
 }
@@ -36,12 +51,26 @@ impl Service {
     pub fn new(s: Settings, store: Store) -> anyhow::Result<Self> {
         let upstream = match (s.mode, s.target_server.transport) {
             (ServerMode::Serve, _) => Upstream::Offline,
-            (_, Transport::Grpc) => Upstream::Grpc(
-                Client::new(Endpoint::from_shared(s.target_server.host)?.connect_lazy())
-                    .max_decoding_message_size(LIMIT)
-                    .max_encoding_message_size(LIMIT),
+            (_, Transport::Grpc) => {
+                let endpoint = Endpoint::from_shared(s.target_server.host)
+                    .context("Invalid gRPC target_server.host")?;
+                let target = endpoint
+                    .uri()
+                    .authority()
+                    .map(|a| a.as_str().rsplit('@').next().unwrap_or_default())
+                    .context("gRPC target_server.host must include the host name")?
+                    .to_owned();
+                Upstream::Grpc(
+                    Client::new(endpoint.connect_timeout(CONNECT_TIMEOUT).connect_lazy())
+                        .max_decoding_message_size(LIMIT)
+                        .max_encoding_message_size(LIMIT),
+                    target,
+                )
+            }
+            (_, Transport::Http) => Upstream::Http(
+                http::Client::new(s.target_server.host)
+                    .context("Invalid HTTP target_server.host")?,
             ),
-            (_, Transport::Http) => Upstream::Http(http::Client::new(s.target_server.host)?),
         };
         Ok(Self {
             upstream,
@@ -63,6 +92,7 @@ impl Service {
                 .await
                 .map_err(internal)?
         {
+            log::debug!("Replaying inference for model {:?}", r.model_name);
             out.id = r.id.clone();
             return Ok(out);
         }
@@ -70,15 +100,26 @@ impl Service {
             name: r.model_name.clone(),
             version: r.model_version.clone(),
         };
+        log::debug!("No replay available for model {:?}", r.model_name);
         let out = match &self.upstream {
-            Upstream::Grpc(client) => client.clone().model_infer(req).await?.into_inner(),
+            Upstream::Grpc(client, target) => client
+                .clone()
+                .model_infer(req)
+                .await
+                .map_err(|e| grpc_error(e, target))?
+                .into_inner(),
             Upstream::Http(client) => client.infer(r).await?,
             Upstream::Offline if key.is_none() => {
                 return Err(Status::unimplemented(
                     "stateful inference requires live upstream",
                 ));
             }
-            Upstream::Offline => return Err(Status::not_found("no matching inference recording")),
+            Upstream::Offline => {
+                return Err(Status::not_found(format!(
+                    "No matching inference recording for model {:?} (requested version {:?}). Collect this request before replaying it.",
+                    r.model_name, r.model_version
+                )));
+            }
         };
         if let Some(key) = key {
             self.store
@@ -160,9 +201,19 @@ macro_rules! forward_rpc {
             return Ok(Response::new(out));
         }
         let response = match &$service.upstream {
-            Upstream::Grpc(client) => client.clone().$method($request).await?,
+            Upstream::Grpc(client, target) => client
+                .clone()
+                .$method($request)
+                .await
+                .map_err(|e| grpc_error(e, target))?,
             Upstream::Http(client) => Response::new(client.rpc($name, $request.get_ref()).await?),
-            Upstream::Offline if cache => return Err(Status::not_found("no recorded response")),
+            Upstream::Offline if cache => {
+                return Err(Status::not_found(concat!(
+                    "No recorded ",
+                    $name,
+                    " response. Collect this request before replaying it."
+                )));
+            }
             Upstream::Offline => {
                 return Err(Status::unimplemented("operation requires a live upstream"));
             }
@@ -193,10 +244,11 @@ impl GrpcInferenceService for Service {
             return Ok(Response::new(ServerReadyResponse { ready: true }));
         }
         let ready = match &self.upstream {
-            Upstream::Grpc(c) => c
+            Upstream::Grpc(c, target) => c
                 .clone()
                 .server_ready(ServerReadyRequest {})
-                .await?
+                .await
+                .map_err(|e| grpc_error(e, target))?
                 .into_inner(),
             Upstream::Http(c) => c.rpc("ServerReady", &ServerReadyRequest {}).await?,
             Upstream::Offline => unreachable!(),
@@ -212,7 +264,11 @@ impl GrpcInferenceService for Service {
             return Ok(Response::new(ModelReadyResponse { ready: true }));
         }
         match &self.upstream {
-            Upstream::Grpc(c) => c.clone().model_ready(r).await,
+            Upstream::Grpc(c, target) => c
+                .clone()
+                .model_ready(r)
+                .await
+                .map_err(|e| grpc_error(e, target)),
             Upstream::Http(c) => Ok(Response::new(c.rpc("ModelReady", req).await?)),
             Upstream::Offline => Ok(Response::new(ModelReadyResponse { ready: false })),
         }
@@ -223,7 +279,7 @@ impl GrpcInferenceService for Service {
     ) -> Rpc<Response<ServerMetadataResponse>> {
         let mut ext = vec!["binary_tensor_data".to_owned()];
         let metadata = match &self.upstream {
-            Upstream::Grpc(c) => c
+            Upstream::Grpc(c, _) => c
                 .clone()
                 .server_metadata(ServerMetadataRequest {})
                 .await
@@ -405,5 +461,28 @@ impl GrpcInferenceService for Service {
             "LogSettings",
             r.get_ref().settings.is_empty()
         )
+    }
+}
+
+#[tonic::async_trait]
+impl crate::health::health_server::Health for Service {
+    async fn check(
+        &self,
+        _: Request<crate::health::HealthCheckRequest>,
+    ) -> Rpc<Response<crate::health::HealthCheckResponse>> {
+        use crate::health::health_check_response::ServingStatus;
+        let ready = self
+            .server_ready(Request::new(ServerReadyRequest {}))
+            .await?
+            .into_inner()
+            .ready;
+        let status = if ready {
+            ServingStatus::Serving
+        } else {
+            ServingStatus::NotServing
+        };
+        Ok(Response::new(crate::health::HealthCheckResponse {
+            status: status.into(),
+        }))
     }
 }

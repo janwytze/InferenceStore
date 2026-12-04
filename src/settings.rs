@@ -1,5 +1,5 @@
 use config::{Config, Environment, File};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use std::collections::HashMap;
 
 #[derive(Deserialize, PartialEq, Clone)]
@@ -51,18 +51,21 @@ pub struct RequestMatching {
     pub parameter_matching: ParameterMatching,
 
     // The request parameter keys that should be matched according to the provided parameter matching config.
+    #[serde(deserialize_with = "collection")]
     pub parameter_keys: Vec<String>,
 
     // The input parameter matching config.
     pub input_parameter_matching: ParameterMatching,
 
     // The input parameter keys that should be matched according to the provided parameter matching config.
+    #[serde(deserialize_with = "collection")]
     pub input_parameter_keys: HashMap<String, Vec<String>>,
 
     // The output parameter matching config.
     pub output_parameter_matching: ParameterMatching,
 
     // The output parameter keys that should be matched according to the provided parameter matching config.
+    #[serde(deserialize_with = "collection")]
     pub output_parameter_keys: HashMap<String, Vec<String>>,
 
     // When true, an incoming request that has a subset of outputs of a cached request, is considered matched.
@@ -82,6 +85,24 @@ pub struct Settings {
     pub target_server: TargetServer,
     pub request_matching: RequestMatching,
     pub request_collection: RequestCollection,
+}
+
+// Environment variables carry text. YAML supplies native arrays and maps.
+fn collection<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Input<T> {
+        Text(String),
+        Structured(T),
+    }
+    match Input::deserialize(deserializer)? {
+        Input::Structured(value) => Ok(value),
+        Input::Text(text) => serde_json::from_str(&text).map_err(serde::de::Error::custom),
+    }
 }
 
 impl Settings {

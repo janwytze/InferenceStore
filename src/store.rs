@@ -208,7 +208,8 @@ impl Store {
                 Err(e) => Err(e.error.into()),
             }
         })
-        .await??;
+        .await?
+        .with_context(|| format!("Could not save recording in {}", self.dir.display()))?;
         self.index.write().await.insert(key, installed);
         Ok(())
     }

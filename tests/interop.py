@@ -257,7 +257,7 @@ def upstream(transport):
 
 
 @contextlib.contextmanager
-def recorder(cache, mode, transport, port):
+def recorder(cache, mode, transport, port, *, cwd=None, overrides=None):
     http, rpc = free_port(), free_port()
     env = dict(
         os.environ,
@@ -269,7 +269,10 @@ def recorder(cache, mode, transport, port):
         APP__TARGET_SERVER__TRANSPORT=transport,
         APP__TARGET_SERVER__HOST=f"http://127.0.0.1:{port}",
     )
-    with subprocess.Popen([ROOT / "target/debug/inference-store"], env=env) as process:
+    env.update(overrides or {})
+    with subprocess.Popen(
+        [ROOT / "target/debug/inference-store"], env=env, cwd=cwd
+    ) as process:
         try:
             for _ in range(150):
                 if process.poll() is not None:
@@ -279,6 +282,8 @@ def recorder(cache, mode, transport, port):
                         break
                 except OSError:
                     time.sleep(0.05)
+            else:
+                raise TimeoutError("recorder never became live")
             yield {th: http, tg: rpc}
         finally:
             process.terminate()

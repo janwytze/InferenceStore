@@ -324,14 +324,22 @@ fn raw_header(meta: ModelMetadataResponse, n: usize, batched: bool) -> Result<wi
 #[derive(Clone)]
 pub struct Client {
     url: String,
+    origin: String,
     client: reqwest::Client,
 }
 impl Client {
     pub fn new(url: String) -> Result<Self> {
-        let _ = reqwest::Url::parse(&url)?;
+        let parsed = reqwest::Url::parse(&url)?;
+        ensure!(
+            matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some(),
+            "expected an http or https URL with a host name"
+        );
         Ok(Self {
+            origin: parsed.origin().ascii_serialization(),
             url: url.trim_end_matches('/').to_owned(),
-            client: reqwest::Client::builder().build()?,
+            client: reqwest::Client::builder()
+                .connect_timeout(crate::service::CONNECT_TIMEOUT)
+                .build()?,
         })
     }
     async fn send(
@@ -354,10 +362,17 @@ impl Client {
         } else {
             self.client.get(url)
         };
-        let mut res = req
-            .send()
-            .await
-            .map_err(|e| Status::unavailable(e.to_string()))?;
+        let mut res = req.send().await.map_err(|e| {
+            if e.is_connect() {
+                crate::service::connection_error("HTTP", &self.origin)
+            } else {
+                Status::unavailable(format!(
+                    "HTTP upstream request to {} failed: {}",
+                    self.origin,
+                    e.without_url()
+                ))
+            }
+        })?;
         let headers = res.headers().clone();
         let status = res.status();
         let mut b = Vec::new();

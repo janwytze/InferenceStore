@@ -16,5 +16,6 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - run: pip install 'tritonclient[http,grpc]==2.75.0'
+      - run: pip install 'tritonclient[http,grpc]==2.75.0' 'grpcio-health-checking==1.75.1'
       - run: python tests/interop.py
+      - run: python tests/config_and_errors.py

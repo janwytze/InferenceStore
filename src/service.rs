@@ -1,386 +1,488 @@
+use crate::{
+    LIMIT, extension, http,
+    proto::*,
+    settings::*,
+    store::{Key, Record, Store},
+    stream,
+};
+use anyhow::Context;
+use grpc_inference_service_client::GrpcInferenceServiceClient as Client;
+use grpc_inference_service_server::GrpcInferenceService;
+use prost::Message;
+use std::error::Error;
 use std::sync::Arc;
-
-use tokio::sync::mpsc;
-use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
-use tonic::codegen::tokio_stream::StreamExt;
-use tonic::transport::Channel;
-use tonic::{Request, Response, Status, Streaming};
-
-use crate::caching::cachable_modelconfig::CachableModelConfig;
-use crate::caching::cachable_modelinfer::CachableModelInfer;
-use crate::caching::cachestore::CacheStore;
-use crate::parsing::input::ProcessedInput;
-use crate::parsing::output::ProcessedOutput;
-use crate::service::inference_protocol::{
-    CudaSharedMemoryRegisterRequest, CudaSharedMemoryRegisterResponse,
-    CudaSharedMemoryStatusRequest, CudaSharedMemoryStatusResponse,
-    CudaSharedMemoryUnregisterRequest, CudaSharedMemoryUnregisterResponse, LogSettingsRequest,
-    LogSettingsResponse, ModelConfigRequest, ModelConfigResponse, ModelStatisticsRequest,
-    ModelStatisticsResponse, ModelStreamInferResponse, RepositoryIndexRequest,
-    RepositoryIndexResponse, RepositoryModelLoadRequest, RepositoryModelLoadResponse,
-    RepositoryModelUnloadRequest, RepositoryModelUnloadResponse, SystemSharedMemoryRegisterRequest,
-    SystemSharedMemoryRegisterResponse, SystemSharedMemoryStatusRequest,
-    SystemSharedMemoryStatusResponse, SystemSharedMemoryUnregisterRequest,
-    SystemSharedMemoryUnregisterResponse, TraceSettingRequest, TraceSettingResponse,
+use tonic::{
+    Request, Response, Status,
+    transport::{Channel, Endpoint},
 };
-use crate::settings::Settings;
-use inference_protocol::grpc_inference_service_client::GrpcInferenceServiceClient;
-use inference_protocol::grpc_inference_service_server::GrpcInferenceService;
-use inference_protocol::{
-    ModelInferRequest, ModelInferResponse, ModelMetadataRequest, ModelMetadataResponse,
-    ModelReadyRequest, ModelReadyResponse, ServerLiveRequest, ServerLiveResponse,
-    ServerMetadataRequest, ServerMetadataResponse, ServerReadyRequest, ServerReadyResponse,
-};
-use log::{debug, warn};
-
-pub mod inference_protocol {
-    tonic::include_proto!("inference");
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub type Rpc<T> = Result<T, Status>;
+pub fn internal(e: impl std::fmt::Display) -> Status {
+    Status::internal(format!("{e:#}"))
 }
-
-pub struct InferenceStoreGrpcInferenceService {
-    settings: Settings,
-    inference_service_client: Option<GrpcInferenceServiceClient<Channel>>,
-    inference_store: Arc<CacheStore<CachableModelInfer>>,
-    config_store: Arc<CacheStore<CachableModelConfig>>,
+pub fn invalid(e: impl std::fmt::Display) -> Status {
+    Status::invalid_argument(e.to_string())
 }
-
-impl InferenceStoreGrpcInferenceService {
-    pub fn new(
-        settings: Settings,
-        inference_store: CacheStore<CachableModelInfer>,
-        config_store: CacheStore<CachableModelConfig>,
-        inference_service_client: Option<GrpcInferenceServiceClient<Channel>>,
-    ) -> Self {
-        Self {
-            inference_store: Arc::new(inference_store),
-            config_store: Arc::new(config_store),
-            settings,
-            inference_service_client,
+pub fn connection_error(transport: &str, target: &str) -> Status {
+    Status::unavailable(format!(
+        "Could not reach the {transport} upstream at {target}. Check target_server.host and that the inference server is listening."
+    ))
+}
+pub fn grpc_error(status: Status, target: &str) -> Status {
+    if status.code() == tonic::Code::Unavailable && status.source().is_some() {
+        connection_error("gRPC", target)
+    } else {
+        status
+    }
+}
+#[derive(Clone)]
+pub enum Upstream {
+    Grpc(Client<Channel>, String),
+    Http(http::Client),
+    Offline,
+}
+#[derive(Clone)]
+pub struct Service {
+    pub upstream: Upstream,
+    pub store: Store,
+    pub matching: Arc<RequestMatching>,
+}
+impl Service {
+    pub fn new(s: Settings, store: Store) -> anyhow::Result<Self> {
+        let upstream = match (s.mode, s.target_server.transport) {
+            (ServerMode::Serve, _) => Upstream::Offline,
+            (_, Transport::Grpc) => {
+                let endpoint = Endpoint::from_shared(s.target_server.host)
+                    .context("Invalid gRPC target_server.host")?;
+                let target = endpoint
+                    .uri()
+                    .authority()
+                    .map(|a| a.as_str().rsplit('@').next().unwrap_or_default())
+                    .context("gRPC target_server.host must include the host name")?
+                    .to_owned();
+                Upstream::Grpc(
+                    Client::new(endpoint.connect_timeout(CONNECT_TIMEOUT).connect_lazy())
+                        .max_decoding_message_size(LIMIT)
+                        .max_encoding_message_size(LIMIT),
+                    target,
+                )
+            }
+            (_, Transport::Http) => Upstream::Http(
+                http::Client::new(s.target_server.host)
+                    .context("Invalid HTTP target_server.host")?,
+            ),
+        };
+        Ok(Self {
+            upstream,
+            store,
+            matching: Arc::new(s.request_matching),
+        })
+    }
+    pub async fn infer(&self, req: Request<ModelInferRequest>) -> Rpc<ModelInferResponse> {
+        let r = req.get_ref();
+        let key = if live_only(r) {
+            None
+        } else {
+            Some(Key::new(r, &self.matching).map_err(invalid)?)
+        };
+        if let Some(k) = &key
+            && let Some(mut out) = self
+                .store
+                .infer(k, self.matching.match_pruned_output)
+                .await
+                .map_err(internal)?
+        {
+            log::debug!("Replaying inference for model {:?}", r.model_name);
+            out.id = r.id.clone();
+            return Ok(out);
         }
+        let metadata = ModelMetadataRequest {
+            name: r.model_name.clone(),
+            version: r.model_version.clone(),
+        };
+        log::debug!("No replay available for model {:?}", r.model_name);
+        let out = match &self.upstream {
+            Upstream::Grpc(client, target) => client
+                .clone()
+                .model_infer(req)
+                .await
+                .map_err(|e| grpc_error(e, target))?
+                .into_inner(),
+            Upstream::Http(client) => client.infer(r).await?,
+            Upstream::Offline if key.is_none() => {
+                return Err(Status::unimplemented(
+                    "stateful inference requires live upstream",
+                ));
+            }
+            Upstream::Offline => {
+                return Err(Status::not_found(format!(
+                    "No matching inference recording for model {:?} (requested version {:?}). Collect this request before replaying it.",
+                    r.model_name, r.model_version
+                )));
+            }
+        };
+        if let Some(key) = key {
+            self.store
+                .put(
+                    Record::Infer {
+                        key,
+                        outputs: out.outputs.iter().map(|t| t.name.clone()).collect(),
+                        resolved: out.model_version.clone(),
+                    },
+                    out.encode_to_vec(),
+                )
+                .await
+                .map_err(internal)?;
+            self.capture_metadata(metadata, &out.model_version).await;
+        }
+        Ok(out)
+    }
+    pub async fn capture_metadata(&self, req: ModelMetadataRequest, resolved: &str) {
+        let response = self.model_metadata(Request::new(req.clone())).await;
+        match response {
+            Ok(r) if req.version != resolved && !resolved.is_empty() => {
+                let alias = ModelMetadataRequest {
+                    name: req.name,
+                    version: resolved.into(),
+                };
+                if let Err(e) = self
+                    .store
+                    .put(
+                        rpc_key("ModelMetadata", &alias),
+                        r.into_inner().encode_to_vec(),
+                    )
+                    .await
+                {
+                    log::warn!("metadata recording: {e}")
+                }
+            }
+            Err(e) => log::warn!("model metadata unavailable: {e}"),
+            _ => {}
+        }
+    }
+}
+pub fn live_only(r: &ModelInferRequest) -> bool {
+    r.parameters.keys().any(|k| {
+        matches!(
+            k.as_str(),
+            "sequence_id" | "sequence_start" | "sequence_end"
+        )
+    }) || r
+        .inputs
+        .iter()
+        .any(|t| t.parameters.contains_key("shared_memory_region"))
+        || r.outputs
+            .iter()
+            .any(|t| t.parameters.contains_key("shared_memory_region"))
+}
+fn rpc_key(method: &str, r: &impl Message) -> Record {
+    Record::Rpc {
+        method: method.into(),
+        request: hex::encode(r.encode_to_vec()),
+    }
+}
+impl Service {
+    async fn cached<M: Message + Default>(&self, record: &Record) -> Rpc<Option<M>> {
+        let b = self
+            .store
+            .get(|candidate| candidate == record)
+            .await
+            .map_err(internal)?;
+        b.map(|b| M::decode(b.as_slice()).map_err(internal))
+            .transpose()
+    }
+}
+// Preserve each RPC's tonic request metadata when forwarding on the same transport.
+macro_rules! forward_rpc {
+    ($service:expr, $request:expr, $method:ident, $name:literal, $cache:expr) => {{
+        let cache = $cache;
+        let record = rpc_key($name, $request.get_ref());
+        if cache && let Some(out) = $service.cached(&record).await? {
+            return Ok(Response::new(out));
+        }
+        let response = match &$service.upstream {
+            Upstream::Grpc(client, target) => client
+                .clone()
+                .$method($request)
+                .await
+                .map_err(|e| grpc_error(e, target))?,
+            Upstream::Http(client) => Response::new(client.rpc($name, $request.get_ref()).await?),
+            Upstream::Offline if cache => {
+                return Err(Status::not_found(concat!(
+                    "No recorded ",
+                    $name,
+                    " response. Collect this request before replaying it."
+                )));
+            }
+            Upstream::Offline => {
+                return Err(Status::unimplemented("operation requires a live upstream"));
+            }
+        };
+        if cache {
+            $service
+                .store
+                .put(record, response.get_ref().encode_to_vec())
+                .await
+                .map_err(internal)?;
+        }
+        Ok(response)
+    }};
+}
+#[tonic::async_trait]
+impl GrpcInferenceService for Service {
+    async fn server_live(
+        &self,
+        _: Request<ServerLiveRequest>,
+    ) -> Rpc<Response<ServerLiveResponse>> {
+        Ok(Response::new(ServerLiveResponse { live: true }))
+    }
+    async fn server_ready(
+        &self,
+        _: Request<ServerReadyRequest>,
+    ) -> Rpc<Response<ServerReadyResponse>> {
+        if matches!(self.upstream, Upstream::Offline) || self.store.has_inference().await {
+            return Ok(Response::new(ServerReadyResponse { ready: true }));
+        }
+        let ready = match &self.upstream {
+            Upstream::Grpc(c, target) => c
+                .clone()
+                .server_ready(ServerReadyRequest {})
+                .await
+                .map_err(|e| grpc_error(e, target))?
+                .into_inner(),
+            Upstream::Http(c) => c.rpc("ServerReady", &ServerReadyRequest {}).await?,
+            Upstream::Offline => unreachable!(),
+        };
+        Ok(Response::new(ready))
+    }
+    async fn model_ready(
+        &self,
+        r: Request<ModelReadyRequest>,
+    ) -> Rpc<Response<ModelReadyResponse>> {
+        let req = r.get_ref();
+        if self.store.ready(&req.name, &req.version).await {
+            return Ok(Response::new(ModelReadyResponse { ready: true }));
+        }
+        match &self.upstream {
+            Upstream::Grpc(c, target) => c
+                .clone()
+                .model_ready(r)
+                .await
+                .map_err(|e| grpc_error(e, target)),
+            Upstream::Http(c) => Ok(Response::new(c.rpc("ModelReady", req).await?)),
+            Upstream::Offline => Ok(Response::new(ModelReadyResponse { ready: false })),
+        }
+    }
+    async fn server_metadata(
+        &self,
+        _: Request<ServerMetadataRequest>,
+    ) -> Rpc<Response<ServerMetadataResponse>> {
+        let mut ext = vec!["binary_tensor_data".to_owned()];
+        let metadata = match &self.upstream {
+            Upstream::Grpc(c, _) => c
+                .clone()
+                .server_metadata(ServerMetadataRequest {})
+                .await
+                .map(Response::into_inner),
+            Upstream::Http(c) => c.rpc("ServerMetadata", &ServerMetadataRequest {}).await,
+            Upstream::Offline => Err(Status::unavailable("offline")),
+        };
+        if let Ok(meta) = metadata {
+            ext.extend(
+                meta.extensions
+                    .into_iter()
+                    .filter(|s| extension::supported(s)),
+            )
+        } else {
+            for (read, cap) in [
+                ("ModelConfig", "model_configuration"),
+                ("ModelStatistics", "statistics"),
+            ] {
+                if self.store.has_rpc(read).await {
+                    ext.push(cap.into())
+                }
+            }
+        }
+        ext.sort();
+        ext.dedup();
+        Ok(Response::new(ServerMetadataResponse {
+            name: "InferenceStore".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            extensions: ext,
+        }))
+    }
+    async fn model_infer(
+        &self,
+        r: Request<ModelInferRequest>,
+    ) -> Rpc<Response<ModelInferResponse>> {
+        self.infer(r).await.map(Response::new)
+    }
+    type ModelStreamInferStream = stream::Output;
+    async fn model_stream_infer(
+        &self,
+        r: Request<tonic::Streaming<ModelInferRequest>>,
+    ) -> Rpc<Response<Self::ModelStreamInferStream>> {
+        stream::start(self.clone(), r).await.map(Response::new)
+    }
+    async fn model_metadata(
+        &self,
+        r: Request<ModelMetadataRequest>,
+    ) -> Rpc<Response<ModelMetadataResponse>> {
+        forward_rpc!(self, r, model_metadata, "ModelMetadata", true)
+    }
+    async fn model_config(
+        &self,
+        r: Request<ModelConfigRequest>,
+    ) -> Rpc<Response<ModelConfigResponse>> {
+        forward_rpc!(self, r, model_config, "ModelConfig", true)
+    }
+    async fn model_statistics(
+        &self,
+        r: Request<ModelStatisticsRequest>,
+    ) -> Rpc<Response<ModelStatisticsResponse>> {
+        forward_rpc!(self, r, model_statistics, "ModelStatistics", true)
+    }
+    async fn repository_index(
+        &self,
+        r: Request<RepositoryIndexRequest>,
+    ) -> Rpc<Response<RepositoryIndexResponse>> {
+        forward_rpc!(self, r, repository_index, "RepositoryIndex", true)
+    }
+    async fn repository_model_load(
+        &self,
+        r: Request<RepositoryModelLoadRequest>,
+    ) -> Rpc<Response<RepositoryModelLoadResponse>> {
+        forward_rpc!(self, r, repository_model_load, "RepositoryModelLoad", false)
+    }
+    async fn repository_model_unload(
+        &self,
+        r: Request<RepositoryModelUnloadRequest>,
+    ) -> Rpc<Response<RepositoryModelUnloadResponse>> {
+        forward_rpc!(
+            self,
+            r,
+            repository_model_unload,
+            "RepositoryModelUnload",
+            false
+        )
+    }
+    async fn system_shared_memory_status(
+        &self,
+        r: Request<SystemSharedMemoryStatusRequest>,
+    ) -> Rpc<Response<SystemSharedMemoryStatusResponse>> {
+        forward_rpc!(
+            self,
+            r,
+            system_shared_memory_status,
+            "SystemSharedMemoryStatus",
+            false
+        )
+    }
+    async fn system_shared_memory_register(
+        &self,
+        r: Request<SystemSharedMemoryRegisterRequest>,
+    ) -> Rpc<Response<SystemSharedMemoryRegisterResponse>> {
+        forward_rpc!(
+            self,
+            r,
+            system_shared_memory_register,
+            "SystemSharedMemoryRegister",
+            false
+        )
+    }
+    async fn system_shared_memory_unregister(
+        &self,
+        r: Request<SystemSharedMemoryUnregisterRequest>,
+    ) -> Rpc<Response<SystemSharedMemoryUnregisterResponse>> {
+        forward_rpc!(
+            self,
+            r,
+            system_shared_memory_unregister,
+            "SystemSharedMemoryUnregister",
+            false
+        )
+    }
+    async fn cuda_shared_memory_status(
+        &self,
+        r: Request<CudaSharedMemoryStatusRequest>,
+    ) -> Rpc<Response<CudaSharedMemoryStatusResponse>> {
+        forward_rpc!(
+            self,
+            r,
+            cuda_shared_memory_status,
+            "CudaSharedMemoryStatus",
+            false
+        )
+    }
+    async fn cuda_shared_memory_register(
+        &self,
+        r: Request<CudaSharedMemoryRegisterRequest>,
+    ) -> Rpc<Response<CudaSharedMemoryRegisterResponse>> {
+        forward_rpc!(
+            self,
+            r,
+            cuda_shared_memory_register,
+            "CudaSharedMemoryRegister",
+            false
+        )
+    }
+    async fn cuda_shared_memory_unregister(
+        &self,
+        r: Request<CudaSharedMemoryUnregisterRequest>,
+    ) -> Rpc<Response<CudaSharedMemoryUnregisterResponse>> {
+        forward_rpc!(
+            self,
+            r,
+            cuda_shared_memory_unregister,
+            "CudaSharedMemoryUnregister",
+            false
+        )
+    }
+    async fn trace_setting(
+        &self,
+        r: Request<TraceSettingRequest>,
+    ) -> Rpc<Response<TraceSettingResponse>> {
+        forward_rpc!(
+            self,
+            r,
+            trace_setting,
+            "TraceSetting",
+            r.get_ref().settings.is_empty()
+        )
+    }
+    async fn log_settings(
+        &self,
+        r: Request<LogSettingsRequest>,
+    ) -> Rpc<Response<LogSettingsResponse>> {
+        forward_rpc!(
+            self,
+            r,
+            log_settings,
+            "LogSettings",
+            r.get_ref().settings.is_empty()
+        )
     }
 }
 
 #[tonic::async_trait]
-impl GrpcInferenceService for InferenceStoreGrpcInferenceService {
-    async fn server_live(
+impl crate::health::health_server::Health for Service {
+    async fn check(
         &self,
-        _request: Request<ServerLiveRequest>,
-    ) -> Result<Response<ServerLiveResponse>, Status> {
-        Ok(Response::new(ServerLiveResponse { live: true }))
-    }
-
-    async fn server_ready(
-        &self,
-        _request: Request<ServerReadyRequest>,
-    ) -> Result<Response<ServerReadyResponse>, Status> {
-        Ok(Response::new(ServerReadyResponse { ready: true }))
-    }
-
-    async fn model_ready(
-        &self,
-        _request: Request<ModelReadyRequest>,
-    ) -> Result<Response<ModelReadyResponse>, Status> {
-        Ok(Response::new(ModelReadyResponse { ready: true }))
-    }
-
-    async fn server_metadata(
-        &self,
-        _request: Request<ServerMetadataRequest>,
-    ) -> Result<Response<ServerMetadataResponse>, Status> {
-        Ok(Response::new(ServerMetadataResponse {
-            name: String::from("Inference Store Server"),
-            version: String::from("0.0.0"),
-            extensions: Vec::new(),
-        }))
-    }
-    async fn model_metadata(
-        &self,
-        _request: Request<ModelMetadataRequest>,
-    ) -> Result<Response<ModelMetadataResponse>, Status> {
-        Ok(Response::new(ModelMetadataResponse {
-            name: String::from("test"),
-            platform: String::from("test"),
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            versions: Vec::new(),
-        }))
-    }
-
-    async fn model_infer(
-        &self,
-        request: Request<ModelInferRequest>,
-    ) -> Result<Response<ModelInferResponse>, Status> {
-        let parsed_input = ProcessedInput::from_infer_request(request.get_ref().clone());
-
-        if let Some(cached_output) = self
-            .inference_store
-            .find_output(&parsed_input, &self.settings.get_match_config())
-            .await
-        {
-            let response = cached_output.to_response(request.get_ref().clone());
-            return Ok(Response::new(response));
-        }
-
-        // When self.inference_service_client is None, Serve mode is enabled.
-        // In Serve mode only requests from cache will be served.
-        let inference_service_client = match &self.inference_service_client {
-            Some(client) => client,
-            None => return Err(Status::not_found("could not match request")),
+        _: Request<crate::health::HealthCheckRequest>,
+    ) -> Rpc<Response<crate::health::HealthCheckResponse>> {
+        use crate::health::health_check_response::ServingStatus;
+        let ready = self
+            .server_ready(Request::new(ServerReadyRequest {}))
+            .await?
+            .into_inner()
+            .ready;
+        let status = if ready {
+            ServingStatus::Serving
+        } else {
+            ServingStatus::NotServing
         };
-
-        let response = inference_service_client
-            .clone()
-            .model_infer(request)
-            .await?;
-
-        let processed_response = ProcessedOutput::from_response(response.get_ref());
-
-        if let Err(err) = self
-            .inference_store
-            .store(parsed_input, processed_response)
-            .await
-        {
-            return Err(Status::unknown(err.to_string()));
-        }
-
-        Ok(Response::new(response.into_inner()))
-    }
-
-    type ModelStreamInferStream = ReceiverStream<Result<ModelStreamInferResponse, Status>>;
-
-    async fn model_stream_infer(
-        &self,
-        request: Request<Streaming<ModelInferRequest>>,
-    ) -> Result<Response<Self::ModelStreamInferStream>, Status> {
-        debug!("Received model_stream_infer request");
-
-        let mut stream = request.into_inner();
-        let (tx, rx) = mpsc::channel(4);
-
-        let inference_service_client = self.inference_service_client.clone();
-        let inference_store = self.inference_store.clone();
-        let settings = self.settings.clone();
-
-        tokio::spawn(async move {
-            while let Some(infer_request) = stream.next().await {
-                let infer_request = match infer_request {
-                    Ok(infer_request) => infer_request,
-                    Err(err) => {
-                        debug!("Error receiving request from stream: {err}");
-                        let _ = tx
-                            .send(Ok(ModelStreamInferResponse {
-                                error_message: err.to_string(),
-                                infer_response: None,
-                            }))
-                            .await;
-                        return;
-                    }
-                };
-                let parsed_input = ProcessedInput::from_infer_request(infer_request.clone());
-
-                if let Some(cached_output) = inference_store
-                    .find_output(&parsed_input, &settings.get_match_config())
-                    .await
-                {
-                    debug!("Found input in cache, return the cached output");
-
-                    let response = cached_output.to_stream_response(infer_request);
-                    if let Err(err) = tx.send(Ok(response)).await {
-                        warn!("sending cached response failed: {err}")
-                    }
-                    return;
-                }
-
-                // When self.inference_service_client is None, Serve mode is enabled.
-                // In Serve mode only requests from cache will be served.
-                let inference_service_client = match &inference_service_client {
-                    Some(client) => client,
-                    None => {
-                        if let Err(err) = tx
-                            .send(Err(Status::not_found("could not match request")))
-                            .await
-                        {
-                            warn!("sending inference error response failed: {err}")
-                        }
-
-                        return;
-                    }
-                };
-
-                debug!("Input not found in cache, calling the target grpc server");
-
-                let response = inference_service_client
-                    .clone()
-                    .model_infer(infer_request)
-                    .await;
-
-                let response = match response {
-                    Ok(response) => response,
-                    Err(err) => {
-                        debug!("Target GRPC server returned error: {err}");
-                        if let Err(err) = tx
-                            .send(Ok(ModelStreamInferResponse {
-                                error_message: err.to_string(),
-                                infer_response: None,
-                            }))
-                            .await
-                        {
-                            warn!("sending inference error response failed: {err}")
-                        }
-                        return;
-                    }
-                };
-
-                let processed_response = ProcessedOutput::from_response(response.get_ref());
-
-                debug!("Writing target GRPC server response to disk");
-
-                if let Err(err) = inference_store
-                    .store(parsed_input, processed_response)
-                    .await
-                {
-                    let _ = tx
-                        .send(Ok(ModelStreamInferResponse {
-                            error_message: format!("{err}"),
-                            infer_response: None,
-                        }))
-                        .await;
-                    return;
-                }
-
-                if let Err(err) = tx
-                    .send(Ok(ModelStreamInferResponse {
-                        error_message: "".to_string(),
-                        infer_response: Some(response.into_inner()),
-                    }))
-                    .await
-                {
-                    warn!("sending inference response failed: {err}")
-                }
-            }
-        });
-
-        Ok(Response::new(ReceiverStream::new(rx)))
-    }
-
-    async fn model_config(
-        &self,
-        request: Request<ModelConfigRequest>,
-    ) -> Result<Response<ModelConfigResponse>, Status> {
-        if let Some(cached_output) = self
-            .config_store
-            .find_output(request.get_ref(), &Default::default())
-            .await
-        {
-            return Ok(Response::new(cached_output));
-        }
-
-        let inference_service_client = match &self.inference_service_client {
-            Some(client) => client,
-            None => {
-                return Err(Status::unavailable(
-                    "uncached model config not available during serving mode",
-                ))
-            }
-        };
-
-        match inference_service_client
-            .clone()
-            .model_config(request.get_ref().clone())
-            .await
-        {
-            Ok(res) => {
-                self.config_store
-                    .store(request.into_inner(), res.get_ref().clone())
-                    .await
-                    .unwrap();
-                Ok(Response::new(res.get_ref().clone()))
-            }
-            Err(err) => Err(Status::unknown(err.to_string())),
-        }
-    }
-
-    async fn model_statistics(
-        &self,
-        _request: Request<ModelStatisticsRequest>,
-    ) -> Result<Response<ModelStatisticsResponse>, Status> {
-        todo!()
-    }
-
-    async fn repository_index(
-        &self,
-        _request: Request<RepositoryIndexRequest>,
-    ) -> Result<Response<RepositoryIndexResponse>, Status> {
-        todo!()
-    }
-
-    async fn repository_model_load(
-        &self,
-        _request: Request<RepositoryModelLoadRequest>,
-    ) -> Result<Response<RepositoryModelLoadResponse>, Status> {
-        todo!()
-    }
-
-    async fn repository_model_unload(
-        &self,
-        _request: Request<RepositoryModelUnloadRequest>,
-    ) -> Result<Response<RepositoryModelUnloadResponse>, Status> {
-        todo!()
-    }
-
-    async fn system_shared_memory_status(
-        &self,
-        _request: Request<SystemSharedMemoryStatusRequest>,
-    ) -> Result<Response<SystemSharedMemoryStatusResponse>, Status> {
-        todo!()
-    }
-
-    async fn system_shared_memory_register(
-        &self,
-        _request: Request<SystemSharedMemoryRegisterRequest>,
-    ) -> Result<Response<SystemSharedMemoryRegisterResponse>, Status> {
-        todo!()
-    }
-
-    async fn system_shared_memory_unregister(
-        &self,
-        _request: Request<SystemSharedMemoryUnregisterRequest>,
-    ) -> Result<Response<SystemSharedMemoryUnregisterResponse>, Status> {
-        todo!()
-    }
-
-    async fn cuda_shared_memory_status(
-        &self,
-        _request: Request<CudaSharedMemoryStatusRequest>,
-    ) -> Result<Response<CudaSharedMemoryStatusResponse>, Status> {
-        todo!()
-    }
-
-    async fn cuda_shared_memory_register(
-        &self,
-        _request: Request<CudaSharedMemoryRegisterRequest>,
-    ) -> Result<Response<CudaSharedMemoryRegisterResponse>, Status> {
-        todo!()
-    }
-
-    async fn cuda_shared_memory_unregister(
-        &self,
-        _request: Request<CudaSharedMemoryUnregisterRequest>,
-    ) -> Result<Response<CudaSharedMemoryUnregisterResponse>, Status> {
-        todo!()
-    }
-
-    async fn trace_setting(
-        &self,
-        _request: Request<TraceSettingRequest>,
-    ) -> Result<Response<TraceSettingResponse>, Status> {
-        todo!()
-    }
-
-    async fn log_settings(
-        &self,
-        _request: Request<LogSettingsRequest>,
-    ) -> Result<Response<LogSettingsResponse>, Status> {
-        todo!()
+        Ok(Response::new(crate::health::HealthCheckResponse {
+            status: status.into(),
+        }))
     }
 }

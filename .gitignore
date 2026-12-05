@@ -2,3 +2,4 @@
 target/
 inferencestore/
 *.profraw
+__pycache__/

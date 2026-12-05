@@ -9,7 +9,7 @@ services:
       - ./inferencestore:/app/inferencestore
   triton:
     profiles: [collect]
-    image: nvcr.io/nvidia/tritonserver:25.11-py3
+    image: nvcr.io/nvidia/tritonserver:26.11-py3
     volumes:
       - ./models:/models:ro
     command: ["tritonserver", "--model-repository=/models", "--model-control-mode=explicit", "--load-model=simple"]

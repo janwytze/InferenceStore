@@ -66,7 +66,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked
-python -m pip install 'tritonclient[http,grpc]==2.75.0' 'grpcio-health-checking==1.75.1'
+python -m pip install 'tritonclient[http,grpc]==2.75.0' 'grpcio-health-checking==1.81.2'
 python tests/interop.py
 python tests/config_and_errors.py
 docker build -t inferencestore:test .

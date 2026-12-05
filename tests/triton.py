@@ -120,7 +120,7 @@ def main(image):
             "triton",
             "-v",
             f"{ROOT}/models:/models:ro",
-            os.environ.get("TRITON_IMAGE", "nvcr.io/nvidia/tritonserver:25.11-py3"),
+            os.environ.get("TRITON_IMAGE", "nvcr.io/nvidia/tritonserver:26.11-py3"),
             "tritonserver",
             "--model-repository=/models",
             "--model-control-mode=explicit",

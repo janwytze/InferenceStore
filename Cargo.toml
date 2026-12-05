@@ -10,8 +10,8 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 axum = "0.8"
-base64 = "0.22"
-blake2 = "0.10"
+base64 = "0.23"
+blake2 = "0.11"
 config = { version = "0.15", default-features = false, features = ["yaml"] }
 env_logger = "0.11"
 half = "2"
@@ -19,7 +19,7 @@ hex = "0.4"
 log = "0.4"
 prost = "0.14"
 prost-reflect = { version = "0.16", features = ["serde"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"

@@ -32,3 +32,12 @@ jobs:
           fi
       - name: Record and replay the ONNX model with the built image
         run: python tests/triton.py inferencestore:test
+
+  arm64:
+    name: Test Docker image on ARM64
+    uses: ./.github/workflows/docker-platform.yaml
+    permissions:
+      contents: read
+    with:
+      arch: arm64
+      revision: ${{ github.sha }}

@@ -2,6 +2,15 @@
 
 InferenceStore records model responses for integration tests. Run it in `collect` mode with a gRPC or HTTP inference server, then run it in `serve` mode with the recording directory mounted. The same unary recording can answer a gRPC request, a JSON HTTP request, or a Triton binary HTTP request.
 
+## Docker image
+
+Docker selects a native Linux image for Apple Silicon (`arm64`) and Intel or AMD machines (`amd64`). To start the recorder offline with a directory of recordings:
+
+```sh
+docker run --rm -e APP__MODE=serve -p 8000:8000 -p 50051:50051 \
+  -v "$PWD/inferencestore:/app/inferencestore" ghcr.io/janwytze/inferencestore:0.1.0
+```
+
 ## Record and replay the example model
 
 Install Docker Compose and Git LFS. From a checkout of this repository, initialize the pinned protobuf submodule and fetch the example ONNX model.

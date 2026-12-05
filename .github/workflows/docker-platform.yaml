@@ -1,0 +1,60 @@
+name: Build and smoke-test one Docker platform
+
+on:
+  workflow_call:
+    inputs:
+      arch:
+        required: true
+        type: string
+      revision:
+        required: true
+        type: string
+      image:
+        type: string
+        default: inferencestore:test
+      version:
+        type: string
+      publish:
+        type: boolean
+        default: false
+    outputs:
+      digest:
+        value: ${{ jobs.build.outputs.digest }}
+
+jobs:
+  build:
+    runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.revision }}
+          submodules: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - if: inputs.publish
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ inputs.arch }}
+          tags: ${{ inputs.image }}
+          outputs: ${{ inputs.publish && 'type=image,push-by-digest=true,name-canonical=true,push=true' || 'type=docker' }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ inputs.revision }}
+            org.opencontainers.image.version=${{ inputs.version }}
+          cache-from: type=gha,scope=linux-${{ inputs.arch }}
+          cache-to: type=gha,scope=linux-${{ inputs.arch }},mode=max
+      - name: Run the image on its native architecture
+        env:
+          ARCH: ${{ inputs.arch }}
+          IMAGE: ${{ inputs.publish && format('{0}@{1}', inputs.image, steps.build.outputs.digest) || inputs.image }}
+        run: |
+          python3 tests/image_smoke.py "$IMAGE"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")" = "linux/$ARCH"
